@@ -18,10 +18,19 @@ VS Code show a word diff, instead of painting the whole line.
   for inserted words, on top of the usual line backgrounds.
 - **Only rewrites are marked.** A purely added or purely deleted line keeps nothing but
   its line background, so the view never turns into a wall of highlight.
+- **Few long marks, not one per word.** The spaces and punctuation between two changes are
+  folded into them, so a rewritten passage draws as a handful of continuous marks instead of
+  a confetti of single words; every word between two changes still stays plain.
 - **Survives a whole-file replacement.** When the Host's own comparison degrades to
   "every line deleted, every line added" — because the file only changed its line endings
   (CRLF ↔ LF), or because its line diff hit the Host's 100 ms timeout — the plugin rebuilds
   the comparison from the two sides it carries and shows the real edits again.
+- **Shows a rename as a rename.** A path that disappeared and a path that appeared in the
+  same turn are compared with each other; when their content lines up, the review draws the
+  pair as one renamed file with its real edits instead of "the whole file was deleted".
+- **Says what a deletion really means.** A path the Host only saw disappear is labelled as
+  such, because a rename done outside the file tools looks exactly like a deletion to the
+  change recorder.
 - **Unified and side-by-side** layouts; side-by-side pairs each removal with the addition
   that rewrote it (git-style similarity alignment), not by blind position.
 - **Wrap toggle** that really wraps (long lines fold in unified view, clip per column in
@@ -101,15 +110,21 @@ no extra diffs are computed server-side.
 
 A removal is paired with the addition that rewrote it by token overlap: the run's removals
 and additions are aligned in order so the summed line similarity is largest (git's
-heuristic). A line whose best counterpart overlaps less than 30% stays unpaired, and a
-pair whose marks would cover more than 75% of both lines is drawn plain — in both cases
-the line background is the only signal, exactly what a purely added or deleted line gets.
+heuristic). A line whose best counterpart overlaps less than 25% stays unpaired — unless it
+still shares eight or more words in order, which is what a sentence rewritten in place keeps
+— and a pair whose marks would cover more than 75% of either line is drawn plain: in both
+cases the line background is the only signal, exactly what a purely added or deleted line gets.
 
 Paired lines are tokenized (each CJK character, each word, each whitespace run, each
 punctuation mark) and diffed with a longest-common-subsequence pass after trimming the
 common prefix and suffix, so only genuinely replaced tokens carry a mark. Very large token
 matrices fall back to marking the whole differing span; very long runs fall back to
 positional pairing.
+
+The edit script is then coalesced for drawing: a run holding no word — a space, a comma —
+that sits between two changes is folded into them, which turns "one mark per word separated
+by plain spaces" into a few long marks a reader can actually follow. A run holding a word is
+never folded, so two edits separated by unchanged text stay two marks.
 
 ## When the Host comparison is degenerate
 
@@ -128,6 +143,24 @@ proper hunks with three context lines, which then flow through the same word-mar
 pipeline. The header's `+N -M` totals are recomputed from the rebuilt comparison so they
 match what is drawn. Ordinary comparisons — pure additions, pure deletions, any hunk with
 context — are left exactly as the Host served them.
+
+## When a rename looks like a deletion
+
+The Host records a turn's changed files from git snapshots, or — where no repository encloses
+the working directory — from whole-file copies taken around the file tools. A rename it
+cannot see therefore arrives as one-sided listings: a path with every line removed, and, when
+a file tool created the new name, another with every line added. A `git mv` (or any rename
+run through a shell command) in a workspace whose directory is not itself a git repository
+produces only the first of the two, because nothing a file tool touched ever holds the new
+name, and the review shows the old file as wholly deleted.
+
+When both ends are listed, the plugin compares the removed path's lines with the created
+path's lines. At 50% or more of the lines still lining up in order — a rename keeps its
+content — the pair is drawn as one file: the created name in the body, the real edits between
+the two versions, that rebuild's own `+N -M` totals, a `Renamed in this turn: old → new`
+note, and the same word-level marks as any other comparison. Either end opens the same way.
+A created file that does not line up, or a deletion with no counterpart at all, stays as
+served, with a note that the path is simply gone at the end of the turn.
 
 ## Compatibility
 

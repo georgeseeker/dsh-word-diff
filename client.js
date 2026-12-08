@@ -58,6 +58,8 @@ window.__ModuleLoader__.load({
       oversized: '文件过大，无法显示改动',
       created: '本轮新建的文件',
       deletedFile: '本轮删除的文件',
+      deletedHint: '这个路径在回合结束时已不存在（删除、改名或移动都会这样记录）',
+      renamed: '本轮重命名：{from} → {to}',
       unchanged: '两侧内容相同',
       coarse: '逐行对比超时，按整体替换显示',
       truncated: '只显示前 {count} 行',
@@ -84,6 +86,8 @@ window.__ModuleLoader__.load({
       oversized: 'File too large; changes cannot be shown',
       created: 'Created in this turn',
       deletedFile: 'Deleted in this turn',
+      deletedHint: 'This path no longer exists at the end of the turn (a deletion, a rename, or a move all look like this)',
+      renamed: 'Renamed in this turn: {from} → {to}',
       unchanged: 'Both sides hold the same lines',
       coarse: 'Line comparison timed out; shown as a whole-file replacement',
       truncated: 'Showing the first {count} lines',
@@ -245,6 +249,39 @@ window.__ModuleLoader__.load({
       return runs
     }
 
+    /** Separators that carry no word, so folding them into a change costs the reader nothing. */
+    const SEPARATOR_RUN = /^[\s\p{P}]*$/u
+
+    /**
+     * Fold the separators between two changes into them, so a rewritten passage draws
+     * as a few long marks instead of one mark per word. Only a run holding no word and
+     * sitting between two changes is folded; every word between two changes stays plain,
+     * which keeps separate edits separate.
+     * @param {{text: string, changed: boolean}[]} runs - one side's raw runs.
+     * @returns {{text: string, changed: boolean}[]} the runs to draw.
+     */
+    function coalesceRuns(runs) {
+      const merged = []
+      const push = (text, changed) => {
+        if (text === '') return
+        const last = merged[merged.length - 1]
+        if (last !== undefined && last.changed === changed) last.text += text
+        else merged.push({ text, changed })
+      }
+      for (const run of runs) push(run.text, run.changed)
+      const drawn = []
+      for (let at = 0; at < merged.length; at += 1) {
+        const run = merged[at]
+        const between = at > 0 && at < merged.length - 1
+        const fold = !run.changed && between && SEPARATOR_RUN.test(run.text)
+          && merged[at - 1].changed && merged[at + 1].changed
+        const last = drawn[drawn.length - 1]
+        if (last !== undefined && last.changed === (fold || run.changed)) last.text += run.text
+        else drawn.push({ text: run.text, changed: fold || run.changed })
+      }
+      return drawn
+    }
+
     /**
      * Mark what changed inside one paired deletion and addition.
      * @param {string} leftText - the removed line, without its sign.
@@ -287,26 +324,35 @@ window.__ModuleLoader__.load({
 
     // ── hunk model ────────────────────────────────────────────────────────────
 
-    /** Similarity floor below which a removal and an addition are not treated as a rewritten line. */
-    const MIN_PAIR_SIMILARITY = 0.3
+    /** Similarity at or above which a removal and an addition are the same line rewritten. */
+    const MIN_PAIR_SIMILARITY = 0.25
+    /** Lower similarity that still counts as a rewrite once enough tokens line up in order. */
+    const LOOSE_PAIR_SIMILARITY = 0.2
+    /**
+     * Tokens that must line up for the looser similarity to pair two lines. A sentence
+     * rewritten in place keeps only a fraction of its words — the abstract's contribution
+     * sentence shares a quarter of them — and a ratio alone would call that a replacement.
+     */
+    const MIN_SHARED_TOKENS = 8
     /** Share of either line the marks may cover before the pair is drawn as a plain replacement. */
     const MAX_MARK_RATIO = 0.75
     /** Largest removal/add run aligned by score; longer runs pair by position instead. */
     const MAX_ALIGN_ROWS = 40
 
     /**
-     * Token overlap of two lines, 0..1, used to decide which removal an addition rewrote.
+     * Token overlap of two lines, used to decide which removal an addition rewrote.
      * @param {string} leftText - the removed line.
      * @param {string} rightText - the added line.
-     * @returns {number} twice the shared prefix–suffix-agnostic token count over their total length.
+     * @returns {{ratio: number, shared: number}} twice the shared prefix–suffix-agnostic token
+     *   count over their total length, and that shared count itself.
      */
     function similarity(leftText, rightText) {
       // Whitespace is ignored here: every indented line shares it, and it would
       // otherwise score two unrelated lines as half identical.
       const left = tokenize(leftText).filter(token => token.trim() !== '')
       const right = tokenize(rightText).filter(token => token.trim() !== '')
-      if (left.length === 0 && right.length === 0) return 1
-      if (left.length === 0 || right.length === 0) return 0
+      if (left.length === 0 && right.length === 0) return { ratio: 1, shared: 0 }
+      if (left.length === 0 || right.length === 0) return { ratio: 0, shared: 0 }
       const width = right.length + 1
       const table = new Uint16Array((left.length + 1) * width)
       for (let i = left.length - 1; i >= 0; i -= 1) {
@@ -316,7 +362,17 @@ window.__ModuleLoader__.load({
             : Math.max(table[(i + 1) * width + j], table[i * width + j + 1])
         }
       }
-      return (2 * table[0]) / (left.length + right.length)
+      return { ratio: (2 * table[0]) / (left.length + right.length), shared: table[0] }
+    }
+
+    /**
+     * Whether one aligned pair is the same line rewritten rather than two unrelated lines.
+     * @param {{ratio: number, shared: number}} match - the pair's token overlap.
+     * @returns whether the pair may carry word marks.
+     */
+    function rewritten(match) {
+      return match.ratio >= MIN_PAIR_SIMILARITY
+        || match.ratio >= LOOSE_PAIR_SIMILARITY && match.shared >= MIN_SHARED_TOKENS
     }
 
     /**
@@ -338,10 +394,17 @@ window.__ModuleLoader__.load({
         return pairs
       }
       const score = []
+      const overlaps = []
       for (let i = 0; i < n; i += 1) {
         const row = []
-        for (let j = 0; j < m; j += 1) row.push(similarity(rows[dels[i]].text, rows[adds[j]].text))
+        const overlapsRow = []
+        for (let j = 0; j < m; j += 1) {
+          const match = similarity(rows[dels[i]].text, rows[adds[j]].text)
+          row.push(match.ratio)
+          overlapsRow.push(match)
+        }
         score.push(row)
+        overlaps.push(overlapsRow)
       }
       const best = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0))
       for (let i = n - 1; i >= 0; i -= 1) {
@@ -353,7 +416,7 @@ window.__ModuleLoader__.load({
       let j = 0
       while (i < n && j < m) {
         if (best[i][j] === score[i][j] + best[i + 1][j + 1]) {
-          if (score[i][j] >= MIN_PAIR_SIMILARITY) pairs.push([dels[i], adds[j]])
+          if (rewritten(overlaps[i][j])) pairs.push([dels[i], adds[j]])
           i += 1
           j += 1
         } else if (best[i][j] === best[i + 1][j]) i += 1
@@ -413,6 +476,9 @@ window.__ModuleLoader__.load({
      * no counterpart, so it keeps nothing but its line background. A pair whose
      * marks would cover most of both lines is dropped as well — at that point the
      * line is effectively replaced wholesale and full highlighting reads as noise.
+     * The coverage that decides this is the raw edit script's; the drawn runs then
+     * fold the separators between changes so a rewritten passage reads as a few long
+     * marks rather than one mark per word.
      * @param {ReturnType<typeof hunkRows>} rows - one hunk's rows.
      * @param {Map<number, number>} pairing - removal row → addition row.
      * @returns {(undefined | {text: string, changed: boolean}[])[]} runs per row index.
@@ -423,8 +489,8 @@ window.__ModuleLoader__.load({
         const diff = wordDiff(rows[del].text, rows[add].text)
         if (markedRatio(rows[del].text, diff.left) > MAX_MARK_RATIO) continue
         if (markedRatio(rows[add].text, diff.right) > MAX_MARK_RATIO) continue
-        runs[del] = diff.left
-        runs[add] = diff.right
+        runs[del] = coalesceRuns(diff.left)
+        runs[add] = coalesceRuns(diff.right)
       }
       return runs
     }
@@ -687,6 +753,76 @@ window.__ModuleLoader__.load({
       return { ...diff, hunks: hunksFromOps(ops), coarse: false, added, deleted }
     }
 
+    // ── recovering a rename the Host recorded as a deletion ───────────────────
+
+    /**
+     * Share of two line lists that still lines up in order, 0..1. A renamed file
+     * keeps nearly all of its lines, so this separates it from a turn that simply
+     * created an unrelated file.
+     */
+    const RENAME_MIN_SIMILARITY = 0.5
+    /** Comparisons read while looking for the file a deletion was renamed to. */
+    const MAX_RENAME_CANDIDATES = 2
+
+    /**
+     * The lines one side of a served comparison carries, without their sign.
+     * @param {object[]} hunks - a served text comparison's hunks.
+     * @param {'-' | '+'} sign - which side to keep.
+     * @returns {string[]} that side's lines, in order.
+     */
+    function sideLines(hunks, sign) {
+      const lines = []
+      for (const hunk of hunks) {
+        for (const line of hunk.lines) if (line[0] === sign) lines.push(line.slice(1))
+      }
+      return lines
+    }
+
+    /**
+     * How much of two line lists still lines up in order.
+     * @param {string[]} left - one side's lines.
+     * @param {string[]} right - the other side's lines.
+     * @returns {number} 0..1, the aligned share of the two lists.
+     */
+    function lineSimilarity(left, right) {
+      if (left.length === 0 && right.length === 0) return 1
+      if (left.length === 0 || right.length === 0) return 0
+      let same = 0
+      for (const op of lineOps(left, right)) if (op.kind === 'same') same += 1
+      return (2 * same) / (left.length + right.length)
+    }
+
+    /**
+     * Draw one path's disappearance as the rename its counterpart shows it to be:
+     * the removed file's lines against the lines of the file created in the same
+     * turn, through the same hunk pipeline every other comparison uses.
+     * @param {string[]} beforeLines - the removed path's lines.
+     * @param {{path: string, display: string, lines: string[]}} partner - the created file.
+     * @returns {{diff: object, added: number, deleted: number}} the comparison and its totals.
+     */
+    function renameComparison(beforeLines, partner) {
+      const ops = lineOps(beforeLines, partner.lines)
+      let added = 0
+      let deleted = 0
+      for (const op of ops) {
+        if (op.kind === 'add') added += 1
+        else if (op.kind === 'del') deleted += 1
+      }
+      return {
+        diff: {
+          kind: 'text',
+          path: partner.path,
+          display: partner.display,
+          before: true,
+          after: true,
+          coarse: false,
+          hunks: hunksFromOps(ops),
+        },
+        added,
+        deleted,
+      }
+    }
+
     // ── drawing ───────────────────────────────────────────────────────────────
 
     /** @returns {string | object[]} the text of one row, with marked runs when it has any. */
@@ -703,6 +839,16 @@ window.__ModuleLoader__.load({
 
     function signOf(kind) {
       return kind === 'add' ? '+' : kind === 'del' ? '-' : ' '
+    }
+
+    /**
+     * The last segment of a slash-separated display path.
+     * @param {string} path - a summary `display` value.
+     * @returns {string} its last segment, i.e. the file name.
+     */
+    function basenameOf(path) {
+      const at = path.lastIndexOf('/')
+      return at < 0 ? path : path.slice(at + 1)
     }
 
     function Status({ text, children }) {
@@ -771,17 +917,23 @@ window.__ModuleLoader__.load({
 
     /**
      * Draw one comparison.
-     * @param {object} props - the served comparison and the layout choices.
+     * @param {object} props - the comparison, the layout choices, and an optional lead note.
      * @returns {import('react').ReactNode} the comparison.
      */
-    function DiffView({ diff, split, wrap, inline, t }) {
+    function DiffView({ diff, split, wrap, inline, lead, t }) {
       const model = useMemo(() => (diff.kind === 'text' ? buildModel(diff, inline) : undefined), [diff, inline])
       if (diff.kind === 'binary') return h(Status, { text: t('binary') })
       if (diff.kind === 'oversized') return h(Status, { text: t('oversized') })
       const note = !diff.before ? 'created' : !diff.after ? 'deletedFile' : model.hunks.length === 0 ? 'unchanged' : undefined
       const children = []
+      if (lead !== undefined) children.push(lead)
       if (note !== undefined) {
         children.push(h('p', { key: 'note', className: 'wd-note', 'data-wd-note': note }, t(note)))
+      }
+      // A path that is gone at turn end is all the Host can report: the file may
+      // have been deleted, renamed, or moved by a command the recorder cannot see.
+      if (note === 'deletedFile') {
+        children.push(h('p', { key: 'deleted-hint', className: 'wd-note', 'data-wd-note': 'deletedHint' }, t('deletedHint')))
       }
       if (diff.coarse === true) {
         children.push(h('p', { key: 'coarse', className: 'wd-note' }, t('coarse')))
@@ -983,6 +1135,78 @@ window.__ModuleLoader__.load({
         return { diff: rebuilt, counts: { added: rebuilt.added, deleted: rebuilt.deleted } }
       }, [diff])
 
+      // A path listed as gone, or one listed as created, may be one end of the same
+      // rename: the Host drops a rename it cannot see — a move done through a shell
+      // command, or one its git comparison reported as a deletion plus a creation —
+      // into two one-sided listings. Read the opposite listings that could be the
+      // other end and draw the pair as the rename it is.
+      const [renamed, setRenamed] = useState(undefined)
+      /** Which side of a one-sided comparison this file is, if it is one. */
+      const side = prepared === undefined || prepared.diff.kind !== 'text'
+        || prepared.diff.before === prepared.diff.after ? undefined
+        : prepared.diff.before ? 'gone' : 'new'
+      const counterparts = useMemo(() => {
+        if (side === undefined || file === undefined) return []
+        const ownLines = side === 'gone' ? file.deleted : file.added
+        const found = []
+        for (let at = 0; at < files.length; at += 1) {
+          const entry = files[at]
+          if (at === index || entry.binary === true || entry.oversized === true) continue
+          // Only the opposite one-sided listing can hold the other name of this file.
+          const opposite = side === 'gone' ? entry.added > 0 && entry.deleted === 0 : entry.added === 0 && entry.deleted > 0
+          if (!opposite) continue
+          const gap = Math.abs((side === 'gone' ? entry.added : entry.deleted) - ownLines)
+          // A rename keeps the line count, so a file of a very different size is no counterpart.
+          if (gap > Math.max(40, ownLines * 0.6)) continue
+          found.push({ at, entry, gap })
+        }
+        found.sort((left, right) => left.gap - right.gap)
+        return found.slice(0, MAX_RENAME_CANDIDATES)
+      }, [side, files, index, file])
+      const counterpartKey = counterparts.map(counterpart => counterpart.at).join(',')
+
+      useEffect(() => {
+        if (side === undefined || counterpartKey === '' || prepared === undefined
+          || sessionKey === undefined || seqKey === undefined) {
+          setRenamed(undefined)
+          return undefined
+        }
+        const controller = new AbortController()
+        const mine = sideLines(prepared.diff.hunks, side === 'gone' ? '-' : '+')
+        void (async () => {
+          let best
+          for (const counterpart of counterparts) {
+            const value = await readJson(diffUrl(sessionKey, seqKey, counterpart.at), controller.signal, isDiff)
+            if (controller.signal.aborted) return
+            if (value === null || typeof value !== 'object' || value.kind !== 'text') continue
+            const originLines = side === 'gone' ? mine : sideLines(value.hunks, '-')
+            const targetLines = side === 'gone' ? sideLines(value.hunks, '+') : mine
+            const score = lineSimilarity(originLines, targetLines)
+            if (best === undefined || score > best.score) best = { score, counterpart, originLines, targetLines }
+          }
+          if (controller.signal.aborted) return
+          if (best === undefined || best.score < RENAME_MIN_SIMILARITY) { setRenamed(undefined); return }
+          const origin = side === 'gone' ? file : best.counterpart.entry
+          const target = side === 'gone' ? best.counterpart.entry : file
+          const comparison = renameComparison(best.originLines, {
+            path: target.path, display: target.display, lines: best.targetLines,
+          })
+          // The coordinates ride along, so a slower read can never label another file's view.
+          setRenamed({ ...comparison, from: origin.display, to: target.display, url })
+        })().catch(() => { if (!controller.signal.aborted) setRenamed(undefined) })
+        return () => { controller.abort() }
+      }, [side, counterpartKey, prepared, sessionKey, seqKey, file, url])
+
+      // What the body draws: the rename when one was found, otherwise the served comparison.
+      const matched = renamed !== undefined && renamed.url === url ? renamed : undefined
+      const shown = matched === undefined ? prepared : {
+        diff: matched.diff,
+        counts: { added: matched.added, deleted: matched.deleted },
+      }
+      const lead = matched === undefined ? undefined : h('p', {
+        key: 'renamed', className: 'wd-note', 'data-wd-note': 'renamed',
+      }, t('renamed', { from: basenameOf(matched.from), to: basenameOf(matched.to) }))
+
       if (coordinates === undefined) {
         return h('div', { className: 'wd-root', 'data-word-diff': '' },
           h('style', { key: 'css' }, CSS),
@@ -1000,7 +1224,7 @@ window.__ModuleLoader__.load({
             value: String(index),
             onChange: (event) => { setChosen(Number(event.target.value)) },
           }, files.map((entry, at) => h('option', { key: at, value: String(at) }, entry.display))),
-        file === undefined ? null : h('span', { className: 'wd-counts' }, h(Counts, { file, t, counts: prepared === undefined ? undefined : prepared.counts })),
+        file === undefined ? null : h('span', { className: 'wd-counts' }, h(Counts, { file, t, counts: shown === undefined ? undefined : shown.counts })),
         h('span', { className: 'wd-tools' },
           h(ToolButton, {
             pressed: split, testId: 'split', icon: split ? 'unified' : 'split',
@@ -1031,8 +1255,8 @@ window.__ModuleLoader__.load({
       else if (diff === 'loading' || diff === undefined) body = h(Status, { text: t('loading') })
       else if (diff === 'missing') body = h(Status, { text: t('missing') })
       else if (diff === 'error') body = failure(t('error'), retry)
-      else if (prepared === undefined) body = failure(t('error'), retry)
-      else body = h(DiffView, { diff: prepared.diff, split, wrap, inline, t })
+      else if (shown === undefined) body = failure(t('error'), retry)
+      else body = h(DiffView, { diff: shown.diff, split, wrap, inline, lead, t })
 
       return h('div', { className: 'wd-root', 'data-word-diff': '' },
         h('style', { key: 'css' }, CSS),
