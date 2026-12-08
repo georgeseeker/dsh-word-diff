@@ -135,9 +135,12 @@ separated by at most two unchanged characters are then drawn as one mark, which 
 a heavily rewritten line from turning into confetti; a gap holding a word is never swallowed,
 so two edits separated by real text stay two marks.
 
-Blocks too large to align as one stream (past two million character pairs) fall back to
-pairing rows one by one and diffing their tokens, which needs less memory. Very large token
-matrices fall back to marking the whole differing span.
+Blocks shorter than 500 characters are aligned with a filled table, which favours consecutive
+matches over a merely longest one. Larger blocks use Myers' `O(ND)` pass instead, so their cost
+grows with the block rather than with its square — a 400-line block aligns in a few
+milliseconds, and a 2,500-character edit is about twenty times faster than the table. A block
+whose two sides have almost nothing in common is abandoned after a fixed amount of work and
+drawn line by line, exactly as a block past 200,000 characters is.
 
 ## When the Host comparison is degenerate
 

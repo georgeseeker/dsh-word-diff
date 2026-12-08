@@ -514,8 +514,21 @@ window.__ModuleLoader__.load({
 
     // ── block-wide character alignment ────────────────────────────────────────
 
-    /** Cells the block-wide alignment may build before a block falls back to pairing. */
-    const MAX_BLOCK_MATRIX = 2_000_000
+    /** Characters a block may hold before it is drawn line by line instead of aligned. */
+    const MAX_BLOCK_CHARS = 200_000
+    /**
+     * Character pairs the table pass may fill before the Myers pass takes over.
+     *
+     * The table is O(n*m) in time and memory whatever the change looks like, but on a
+     * short slice it favours consecutive matches over a merely longest one, which reads
+     * better. Myers is O(n+m) in memory and O((n+m)*d) in time, so it is what carries
+     * the large blocks — and the same split VS Code makes.
+     */
+    const SMALL_BLOCK_CHARS = 500
+    /** Lane visits one Myers pass may spend before it leaves the rest of the block unaligned. */
+    const MAX_MYERS_WORK = 2_000_000
+    /** Nesting of the divide-and-conquer pass; deeper is treated as a failure. */
+    const MAX_MYERS_DEPTH = 64
     /** Share of a word that may stay unchanged before a change grows over the whole word. */
     const WORD_KEEP_RATIO = 2 / 3
     /** Equal characters two changes may leave between them before they draw as one. */
@@ -534,16 +547,12 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The runs of characters two streams share, in order.
-     *
-     * Both sides of a change are aligned as one stream instead of line by line, so text
-     * that only moved — a reordered argument list, a wrapped sentence — is recognised as
-     * the same text and is not marked twice.
+     * The common runs of two streams, from a filled table.
      * @param {string} left - the removed rows, joined with newlines.
      * @param {string} right - the added rows, joined with newlines.
      * @returns {{left: number, right: number, length: number}[]} the common runs.
      */
-    function commonRuns(left, right) {
+    function commonRunsByTable(left, right) {
       const length = left.length
       const width = right.length + 1
       const table = new Uint32Array((length + 1) * width)
@@ -576,6 +585,144 @@ window.__ModuleLoader__.load({
         if (table[(i + 1) * width + j] >= table[i * width + j + 1]) i += 1
         else j += 1
       }
+      return runs
+    }
+
+    /**
+     * Where the shortest edit path crosses the middle of a slice.
+     *
+     * Myers walks one diagonal per edit distance and never fills a matrix: a diagonal
+     * name `k` is `x - y`, and the furthest it reaches is kept for each `k`. A forward
+     * sweep and a backward sweep are advanced in lock-step, so the two meet in the
+     * middle after `d` steps instead of after `n*m` cells.
+     * @param {string} left - the removed stream.
+     * @param {string} right - the added stream.
+     * @param {number} lf - first left character of the slice.
+     * @param {number} lt - one past its last left character.
+     * @param {number} rf - first right character of the slice.
+     * @param {number} rt - one past its last right character.
+     * @param {{left: number}} budget - lane visits still allowed; spent in place.
+     * @returns {{x: number, y: number} | undefined} the meeting point, absolute.
+     */
+    function myersSplit(left, right, lf, lt, rf, rt, budget) {
+      const width = lt - lf
+      const height = rt - rf
+      const span = (width + height + 1) >> 1
+      const offset = span + 1
+      const size = 2 * span + 3
+      const forward = new Int32Array(size).fill(-1)
+      const backward = new Int32Array(size).fill(-1)
+      forward[offset + 1] = 0
+      backward[offset + 1] = 0
+      const delta = width - height
+      const odd = (delta & 1) !== 0
+      let forwardStart = 0
+      let forwardEnd = 0
+      let backwardStart = 0
+      let backwardEnd = 0
+      for (let distance = 0; distance < span; distance += 1) {
+        for (let lane = -distance + forwardStart; lane <= distance - forwardEnd; lane += 2) {
+          const at = offset + lane
+          let x = (lane === -distance || (lane !== distance && forward[at - 1] < forward[at + 1]))
+            ? forward[at + 1]
+            : forward[at - 1] + 1
+          let y = x - lane
+          while (x < width && y < height && left.charCodeAt(lf + x) === right.charCodeAt(rf + y)) {
+            x += 1
+            y += 1
+          }
+          forward[at] = x
+          budget.left -= 1
+          if (x > width) forwardEnd += 2
+          else if (y > height) forwardStart += 2
+          else if (odd) {
+            const mirror = offset + delta - lane
+            if (mirror >= 0 && mirror < size && backward[mirror] !== -1) {
+              if (x >= width - backward[mirror]) return { x: lf + x, y: rf + y }
+            }
+          }
+        }
+        for (let lane = -distance + backwardStart; lane <= distance - backwardEnd; lane += 2) {
+          const at = offset + lane
+          let x = (lane === -distance || (lane !== distance && backward[at - 1] < backward[at + 1]))
+            ? backward[at + 1]
+            : backward[at - 1] + 1
+          let y = x - lane
+          while (x < width && y < height
+            && left.charCodeAt(lt - x - 1) === right.charCodeAt(rt - y - 1)) {
+            x += 1
+            y += 1
+          }
+          backward[at] = x
+          budget.left -= 1
+          if (x > width) backwardEnd += 2
+          else if (y > height) backwardStart += 2
+          else if (!odd) {
+            const mirror = offset + delta - lane
+            if (mirror >= 0 && mirror < size && forward[mirror] !== -1) {
+              const x1 = forward[mirror]
+              if (x1 >= width - x) return { x: lf + x1, y: rf + x1 - delta + lane }
+            }
+          }
+        }
+        if (budget.left <= 0) return undefined
+      }
+      return undefined
+    }
+
+    /**
+     * Common runs of a slice, by trimming the equal ends and splitting the middle.
+     * @param {string} left - the removed stream.
+     * @param {string} right - the added stream.
+     * @param {number} lf - first left character of the slice.
+     * @param {number} lt - one past its last left character.
+     * @param {number} rf - first right character of the slice.
+     * @param {number} rt - one past its last right character.
+     * @param {{left: number, right: number, length: number}[]} runs - filled in order.
+     * @param {{left: number}} budget - lane visits still allowed; spent in place.
+     * @param {number} depth - nesting so far.
+     */
+    function myersRuns(left, right, lf, lt, rf, rt, runs, budget, depth) {
+      const startLeft = lf
+      const startRight = rf
+      while (lf < lt && rf < rt && left.charCodeAt(lf) === right.charCodeAt(rf)) {
+        lf += 1
+        rf += 1
+      }
+      if (lf > startLeft) runs.push({ left: startLeft, right: startRight, length: lf - startLeft })
+      let suffix = 0
+      while (lf < lt && rf < rt && left.charCodeAt(lt - 1) === right.charCodeAt(rt - 1)) {
+        lt -= 1
+        rt -= 1
+        suffix += 1
+      }
+      if (lf < lt && rf < rt && depth < MAX_MYERS_DEPTH && budget.left > 0) {
+        const split = myersSplit(left, right, lf, lt, rf, rt, budget)
+        if (split !== undefined
+          && (split.x > lf || split.y > rf) && (split.x < lt || split.y < rt)) {
+          myersRuns(left, right, lf, split.x, rf, split.y, runs, budget, depth + 1)
+          myersRuns(left, right, split.x, lt, split.y, rt, runs, budget, depth + 1)
+        }
+      }
+      if (suffix > 0) runs.push({ left: lt, right: rt, length: suffix })
+    }
+
+    /**
+     * The runs of characters two streams share, in order.
+     *
+     * Both sides of a change are aligned as one stream instead of line by line, so text
+     * that only moved — a reordered argument list, a wrapped sentence — is recognised as
+     * the same text and is not marked twice. Short blocks use the table, which favours
+     * consecutive matches; long ones use Myers, whose memory does not grow with the block.
+     * @param {string} left - the removed rows, joined with newlines.
+     * @param {string} right - the added rows, joined with newlines.
+     * @returns {{left: number, right: number, length: number}[]} the common runs.
+     */
+    function commonRuns(left, right) {
+      if (left.length + right.length < SMALL_BLOCK_CHARS) return commonRunsByTable(left, right)
+      const runs = []
+      const budget = { left: MAX_MYERS_WORK }
+      myersRuns(left, right, 0, left.length, 0, right.length, runs, budget, 0)
       return runs
     }
 
@@ -697,7 +844,7 @@ window.__ModuleLoader__.load({
       const leftText = dels.map(index => rows[index].text).join('\n')
       const rightText = adds.map(index => rows[index].text).join('\n')
       if (leftText === '' || rightText === '') return
-      if (leftText.length * rightText.length > MAX_BLOCK_MATRIX) {
+      if (leftText.length + rightText.length > MAX_BLOCK_CHARS) {
         const fallback = annotatePairs(rows, alignRun(dels, adds, rows))
         for (let at = 0; at < rows.length; at += 1) if (fallback[at] !== undefined) runs[at] = fallback[at]
         return
