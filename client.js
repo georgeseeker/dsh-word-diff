@@ -334,8 +334,11 @@ window.__ModuleLoader__.load({
      * sentence shares a quarter of them — and a ratio alone would call that a replacement.
      */
     const MIN_SHARED_TOKENS = 8
-    /** Share of either line the marks may cover before the pair is drawn as a plain replacement. */
-    const MAX_MARK_RATIO = 0.75
+    /**
+     * Share of a line the marks may cover before it is drawn as a plain replacement.
+     * Past this the marks repaint the line and say nothing the background does not.
+     */
+    const MAX_MARK_RATIO = 0.85
     /** Largest removal/add run aligned by score; longer runs pair by position instead. */
     const MAX_ALIGN_ROWS = 40
 
@@ -472,6 +475,7 @@ window.__ModuleLoader__.load({
     /**
      * Mark what changed inside every paired line.
      *
+     * The pairing path, kept for a block too large to align as one character stream.
      * Only a rewrite is marked: a line that was purely added or purely deleted has
      * no counterpart, so it keeps nothing but its line background. A pair whose
      * marks would cover most of both lines is dropped as well — at that point the
@@ -480,7 +484,7 @@ window.__ModuleLoader__.load({
      * fold the separators between changes so a rewritten passage reads as a few long
      * marks rather than one mark per word.
      * @param {ReturnType<typeof hunkRows>} rows - one hunk's rows.
-     * @param {Map<number, number>} pairing - removal row → addition row.
+     * @param {Iterable<[number, number]>} pairing - removal row → addition row.
      * @returns {(undefined | {text: string, changed: boolean}[])[]} runs per row index.
      */
     function annotatePairs(rows, pairing) {
@@ -506,6 +510,258 @@ window.__ModuleLoader__.load({
       let marked = 0
       for (const run of runs) if (run.changed) marked += run.text.length
       return marked / text.length
+    }
+
+    // ── block-wide character alignment ────────────────────────────────────────
+
+    /** Cells the block-wide alignment may build before a block falls back to pairing. */
+    const MAX_BLOCK_MATRIX = 2_000_000
+    /** Share of a word that may stay unchanged before a change grows over the whole word. */
+    const WORD_KEEP_RATIO = 2 / 3
+    /** Equal characters two changes may leave between them before they draw as one. */
+    const MAX_MATCH_GAP = 2
+
+    /**
+     * Whether one character can sit inside a word.
+     *
+     * ASCII letters and digits only, as VS Code decides it: a word therefore never
+     * crosses a line break, and Chinese is never a word — every character stands alone.
+     * @param {number} code - a UTF-16 code unit.
+     * @returns {boolean} whether it may sit inside a word.
+     */
+    function isWordCode(code) {
+      return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    }
+
+    /**
+     * The runs of characters two streams share, in order.
+     *
+     * Both sides of a change are aligned as one stream instead of line by line, so text
+     * that only moved — a reordered argument list, a wrapped sentence — is recognised as
+     * the same text and is not marked twice.
+     * @param {string} left - the removed rows, joined with newlines.
+     * @param {string} right - the added rows, joined with newlines.
+     * @returns {{left: number, right: number, length: number}[]} the common runs.
+     */
+    function commonRuns(left, right) {
+      const length = left.length
+      const width = right.length + 1
+      const table = new Uint32Array((length + 1) * width)
+      for (let i = length - 1; i >= 0; i -= 1) {
+        const code = left.charCodeAt(i)
+        const row = i * width
+        const next = row + width
+        for (let j = right.length - 1; j >= 0; j -= 1) {
+          table[row + j] = code === right.charCodeAt(j)
+            ? table[next + j + 1] + 1
+            : (table[next + j] >= table[row + j + 1] ? table[next + j] : table[row + j + 1])
+        }
+      }
+      const runs = []
+      let i = 0
+      let j = 0
+      let open
+      while (i < length && j < right.length) {
+        if (left.charCodeAt(i) === right.charCodeAt(j)) {
+          if (open === undefined) {
+            open = { left: i, right: j, length: 0 }
+            runs.push(open)
+          }
+          open.length += 1
+          i += 1
+          j += 1
+          continue
+        }
+        open = undefined
+        if (table[(i + 1) * width + j] >= table[i * width + j + 1]) i += 1
+        else j += 1
+      }
+      return runs
+    }
+
+    /**
+     * A mask of the characters some spans cover.
+     * @param {number} length - the stream length.
+     * @param {[number, number][]} spans - half-open character ranges.
+     * @returns {Uint8Array} 1 where a span reaches.
+     */
+    function coveredMask(length, spans) {
+      const mask = new Uint8Array(length)
+      for (const span of spans) {
+        const from = Math.max(0, span[0])
+        const to = Math.min(length, span[1])
+        if (to > from) mask.fill(1, from, to)
+      }
+      return mask
+    }
+
+    /**
+     * Widen one span to whole words where it cuts them.
+     * @param {string} text - one side's stream.
+     * @param {[number, number]} span - the change.
+     * @returns {[number, number]} the span, widened to word edges when it cut a word.
+     */
+    function wordSpan(text, span) {
+      let start = span[0]
+      let end = span[1]
+      if (start > 0 && start < text.length
+        && isWordCode(text.charCodeAt(start - 1)) && isWordCode(text.charCodeAt(start))) {
+        while (start > 0 && isWordCode(text.charCodeAt(start - 1))) start -= 1
+      }
+      if (end > 0 && end < text.length
+        && isWordCode(text.charCodeAt(end - 1)) && isWordCode(text.charCodeAt(end))) {
+        while (end < text.length && isWordCode(text.charCodeAt(end))) end += 1
+      }
+      return [start, end]
+    }
+
+    /**
+     * Grow a change to whole words, unless the joined words are mostly unchanged.
+     *
+     * Marking half an identifier reads as a typo in the highlighter, so a change that
+     * leaves only a small part of a word changed keeps only its own characters: the
+     * whole word is grown over only when more than a third of it was rewritten.
+     * @param {string} left - the removed stream.
+     * @param {string} right - the added stream.
+     * @param {[number, number]} leftSpan - the change on the removed side.
+     * @param {[number, number]} rightSpan - the change on the added side.
+     * @param {Uint8Array} leftEqual - which removed characters are shared.
+     * @param {Uint8Array} rightEqual - which added characters are shared.
+     * @returns {[[number, number], [number, number]]} the change to draw.
+     */
+    function growChange(left, right, leftSpan, rightSpan, leftEqual, rightEqual) {
+      const grownLeft = wordSpan(left, leftSpan)
+      const grownRight = wordSpan(right, rightSpan)
+      const leftGrown = grownLeft[0] !== leftSpan[0] || grownLeft[1] !== leftSpan[1]
+      const rightGrown = grownRight[0] !== rightSpan[0] || grownRight[1] !== rightSpan[1]
+      if (!leftGrown && !rightGrown) return [leftSpan, rightSpan]
+      let kept = 0
+      for (let at = grownLeft[0]; at < grownLeft[1]; at += 1) if (leftEqual[at] === 1) kept += 1
+      for (let at = grownRight[0]; at < grownRight[1]; at += 1) if (rightEqual[at] === 1) kept += 1
+      const total = (grownLeft[1] - grownLeft[0]) + (grownRight[1] - grownRight[0])
+      return kept < total * WORD_KEEP_RATIO
+        ? [grownLeft, grownRight]
+        : [leftSpan, rightSpan]
+    }
+
+    /**
+     * Cut one side's changed spans into per-row runs.
+     * @param {ReturnType<typeof hunkRows>} rows - the hunk's rows.
+     * @param {number[]} indexes - this side's row indexes, ascending.
+     * @param {[number, number][]} spans - the side's changes, in stream coordinates.
+     * @param {Set<number>} allowed - rows that have a counterpart, so may carry marks.
+     * @param {(undefined | {text: string, changed: boolean}[])[]} runs - filled per row.
+     */
+    function drawSide(rows, indexes, spans, allowed, runs) {
+      let offset = 0
+      for (const index of indexes) {
+        const text = rows[index].text
+        const cuts = []
+        for (const span of spans) {
+          const from = Math.max(span[0], offset)
+          const to = Math.min(span[1], offset + text.length)
+          if (to > from) cuts.push([from - offset, to - offset])
+        }
+        offset += text.length + 1
+        if (cuts.length === 0 || text.length === 0 || !allowed.has(index)) continue
+        cuts.sort((first, second) => first[0] - second[0])
+        const merged = []
+        for (const cut of cuts) {
+          const last = merged[merged.length - 1]
+          if (last !== undefined && cut[0] <= last[1] + MAX_MATCH_GAP) last[1] = Math.max(last[1], cut[1])
+          else merged.push([cut[0], cut[1]])
+        }
+        let marked = 0
+        for (const cut of merged) marked += cut[1] - cut[0]
+        if (marked / text.length > MAX_MARK_RATIO) continue
+        const drawn = []
+        let at = 0
+        for (const cut of merged) {
+          if (cut[0] > at) drawn.push({ text: text.slice(at, cut[0]), changed: false })
+          drawn.push({ text: text.slice(cut[0], cut[1]), changed: true })
+          at = cut[1]
+        }
+        if (at < text.length) drawn.push({ text: text.slice(at), changed: false })
+        runs[index] = coalesceRuns(drawn)
+      }
+    }
+
+    /**
+     * Mark one block of removed and added rows as a single character alignment.
+     * @param {ReturnType<typeof hunkRows>} rows - the hunk's rows.
+     * @param {number[]} dels - the block's removal row indexes.
+     * @param {number[]} adds - the block's addition row indexes.
+     * @param {(undefined | {text: string, changed: boolean}[])[]} runs - filled per row.
+     */
+    function annotateBlock(rows, dels, adds, allowed, runs) {
+      const leftText = dels.map(index => rows[index].text).join('\n')
+      const rightText = adds.map(index => rows[index].text).join('\n')
+      if (leftText === '' || rightText === '') return
+      if (leftText.length * rightText.length > MAX_BLOCK_MATRIX) {
+        const fallback = annotatePairs(rows, alignRun(dels, adds, rows))
+        for (let at = 0; at < rows.length; at += 1) if (fallback[at] !== undefined) runs[at] = fallback[at]
+        return
+      }
+      const common = commonRuns(leftText, rightText)
+      const leftEqual = coveredMask(leftText.length, common.map(run => [run.left, run.left + run.length]))
+      const rightEqual = coveredMask(rightText.length, common.map(run => [run.right, run.right + run.length]))
+      const leftSpans = []
+      const rightSpans = []
+      let leftAt = 0
+      let rightAt = 0
+      for (const run of common) {
+        if (run.left > leftAt || run.right > rightAt) {
+          const grown = growChange(
+            leftText, rightText, [leftAt, run.left], [rightAt, run.right], leftEqual, rightEqual,
+          )
+          leftSpans.push(grown[0])
+          rightSpans.push(grown[1])
+        }
+        leftAt = run.left + run.length
+        rightAt = run.right + run.length
+      }
+      if (leftAt < leftText.length || rightAt < rightText.length) {
+        const grown = growChange(
+          leftText, rightText, [leftAt, leftText.length], [rightAt, rightText.length], leftEqual, rightEqual,
+        )
+        leftSpans.push(grown[0])
+        rightSpans.push(grown[1])
+      }
+      drawSide(rows, dels, leftSpans, allowed, runs)
+      drawSide(rows, adds, rightSpans, allowed, runs)
+    }
+
+    /**
+     * Mark every block of one hunk.
+     *
+     * A block is a run of removals and additions between context lines. Both sides are
+     * aligned as one character stream, so a row is not matched against a single
+     * counterpart row — text that moved is recognised as the same text.
+     * @param {ReturnType<typeof hunkRows>} rows - one hunk's rows.
+     * @param {Map<number, number>} pairing - removal row → addition row.
+     * @returns {(undefined | {text: string, changed: boolean}[])[]} runs per row index.
+     */
+    function annotateBlocks(rows, pairing) {
+      const allowed = new Set(pairing.keys())
+      for (const add of pairing.values()) allowed.add(add)
+      const runs = new Array(rows.length)
+      let at = 0
+      while (at < rows.length) {
+        if (rows[at].kind === 'context') {
+          at += 1
+          continue
+        }
+        const dels = []
+        const adds = []
+        while (at < rows.length && rows[at].kind !== 'context') {
+          if (rows[at].kind === 'del') dels.push(at)
+          else adds.push(at)
+          at += 1
+        }
+        if (dels.length === 0 || adds.length === 0) continue
+        annotateBlock(rows, dels, adds, allowed, runs)
+      }
+      return runs
     }
 
     /**
@@ -560,7 +816,7 @@ window.__ModuleLoader__.load({
         budget -= limited.lines.length
         const rows = hunkRows(limited)
         const pairing = pairRows(rows)
-        const runs = inline ? annotatePairs(rows, pairing) : new Array(rows.length)
+        const runs = inline ? annotateBlocks(rows, pairing) : new Array(rows.length)
         hunks.push({
           header: hunkHeader(limited),
           rows,

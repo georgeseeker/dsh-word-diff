@@ -21,6 +21,11 @@ VS Code show a word diff, instead of painting the whole line.
 - **Few long marks, not one per word.** The spaces and punctuation between two changes are
   folded into them, so a rewritten passage draws as a handful of continuous marks instead of
   a confetti of single words; every word between two changes still stays plain.
+- **Moved text is not marked again.** The two sides of a change are aligned as one character
+  stream rather than line by line, so text that only moved — a reordered list, a rewrapped
+  sentence — lines up with itself instead of reading as a deletion plus an insertion.
+- **Marks stop at word edges.** A rewritten identifier is marked whole (`isEnabled` → `isOn`),
+  never as the halves of the two words that happen to differ.
 - **Survives a whole-file replacement.** When the Host's own comparison degrades to
   "every line deleted, every line added" — because the file only changed its line endings
   (CRLF ↔ LF), or because its line diff hit the Host's 100 ms timeout — the plugin rebuilds
@@ -108,23 +113,31 @@ no extra diffs are computed server-side.
 
 ## What gets marked
 
-A removal is paired with the addition that rewrote it by token overlap: the run's removals
-and additions are aligned in order so the summed line similarity is largest (git's
-heuristic). A line whose best counterpart overlaps less than 25% stays unpaired — unless it
-still shares eight or more words in order, which is what a sentence rewritten in place keeps
-— and a pair whose marks would cover more than 75% of either line is drawn plain: in both
-cases the line background is the only signal, exactly what a purely added or deleted line gets.
+A block of removals and additions between two context lines is aligned as **one character
+stream** per side, not line by line. Text that only moved therefore lines up with itself and
+stays plain, and a change may span the boundary between two rows.
 
-Paired lines are tokenized (each CJK character, each word, each whitespace run, each
-punctuation mark) and diffed with a longest-common-subsequence pass after trimming the
-common prefix and suffix, so only genuinely replaced tokens carry a mark. Very large token
-matrices fall back to marking the whole differing span; very long runs fall back to
-positional pairing.
+Whether a row carries marks at all is decided by the line-level pairing, by two rules:
 
-The edit script is then coalesced for drawing: a run holding no word — a space, a comma —
-that sits between two changes is folded into them, which turns "one mark per word separated
-by plain spaces" into a few long marks a reader can actually follow. A run holding a word is
-never folded, so two edits separated by unchanged text stay two marks.
+- a removal and an addition must look like the same line rewritten — at least 25% token
+  overlap, or 20% while sharing eight or more words in order, which is what a sentence
+  rewritten in place keeps;
+- the marks may not cover more than 85% of the row. Past that they repaint the line and say
+  nothing its background does not, so the row is drawn plain.
+
+A row that fails either rule keeps only its line background, exactly what a purely added or
+deleted line gets.
+
+Inside that, the alignment does the work. A change is grown to whole words where it cuts one
+— `isEnabled` → `isOn` is marked as two words, not as half of each — unless most of the
+joined word is unchanged, in which case only the changed letters are worth marking. Changes
+separated by at most two unchanged characters are then drawn as one mark, which is what stops
+a heavily rewritten line from turning into confetti; a gap holding a word is never swallowed,
+so two edits separated by real text stay two marks.
+
+Blocks too large to align as one stream (past two million character pairs) fall back to
+pairing rows one by one and diffing their tokens, which needs less memory. Very large token
+matrices fall back to marking the whole differing span.
 
 ## When the Host comparison is degenerate
 
