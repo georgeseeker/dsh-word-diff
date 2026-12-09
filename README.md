@@ -124,10 +124,6 @@ Whether a row carries marks at all is decided by the line-level pairing, by two 
   replaced by an unrelated one reads as a deletion and an addition, not as an edit;
 - the marks may not cover more than 85% of the row. Past that they repaint the line and say
   nothing its background does not, so the row is drawn plain.
-- a row carrying more than a dozen marks is drawn plain as well, and so is the rest of its
-  block. A paragraph rewritten sentence by sentence produces dozens of small marks that say
-  less than its background does, and marking one side of a pair but not the other reads as a
-  mistake.
 
 A row that fails either rule keeps only its line background, exactly what a purely added or
 deleted line gets.
