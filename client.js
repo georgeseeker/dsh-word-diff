@@ -529,10 +529,114 @@ window.__ModuleLoader__.load({
     const MAX_MYERS_WORK = 2_000_000
     /** Nesting of the divide-and-conquer pass; deeper is treated as a failure. */
     const MAX_MYERS_DEPTH = 64
-    /** Share of a word that may stay unchanged before a change grows over the whole word. */
-    const WORD_KEEP_RATIO = 2 / 3
     /** Equal characters two changes may leave between them before they draw as one. */
     const MAX_MATCH_GAP = 2
+    /** Characters a one-sided change may slide while the text it produces stays the same. */
+    const MAX_SHIFT_CHARS = 100
+
+    // How good a boundary is to put a change on, as VS Code ranks them: between two
+    // word characters is the worst place, beside a space is fine, beside a comma is
+    // best, and the ends of the text are fine too.
+    const CATEGORY_LOWER = 0
+    const CATEGORY_UPPER = 1
+    const CATEGORY_NUMBER = 2
+    const CATEGORY_END = 3
+    const CATEGORY_OTHER = 4
+    const CATEGORY_SEPARATOR = 5
+    const CATEGORY_SPACE = 6
+    const CATEGORY_CR = 7
+    const CATEGORY_LF = 8
+    const CATEGORY_SCORE = [0, 0, 0, 10, 2, 30, 3, 10, 10]
+
+    /**
+     * The kind of character a boundary sits next to.
+     * @param {number} code - a UTF-16 code unit, or -1 past either end.
+     * @returns {number} one of the CATEGORY_ constants.
+     */
+    function categoryOf(code) {
+      if (code === 10) return CATEGORY_LF
+      if (code === 13) return CATEGORY_CR
+      if (code === 32 || code === 9) return CATEGORY_SPACE
+      if (code >= 97 && code <= 122) return CATEGORY_LOWER
+      if (code >= 65 && code <= 90) return CATEGORY_UPPER
+      if (code >= 48 && code <= 57) return CATEGORY_NUMBER
+      if (code === -1) return CATEGORY_END
+      if (code === 44 || code === 59) return CATEGORY_SEPARATOR
+      return CATEGORY_OTHER
+    }
+
+    /**
+     * How good a position is to end a change on.
+     * @param {string} text - the stream the position belongs to.
+     * @param {number} at - a position between two characters.
+     * @returns {number} the score, larger being a better place to cut.
+     */
+    function boundaryScore(text, at) {
+      const previous = categoryOf(at > 0 ? text.charCodeAt(at - 1) : -1)
+      const next = categoryOf(at < text.length ? text.charCodeAt(at) : -1)
+      if (previous === CATEGORY_CR && next === CATEGORY_LF) return 0
+      if (previous === CATEGORY_LF) return 150
+      let score = 0
+      if (previous !== next) {
+        score += 10
+        if (previous === CATEGORY_LOWER && next === CATEGORY_UPPER) score += 1
+      }
+      return score + CATEGORY_SCORE[previous] + CATEGORY_SCORE[next]
+    }
+
+    /**
+     * Slide a one-sided change to the best boundary it can reach.
+     *
+     * An insertion or a deletion that sits among repeated characters can be stated at
+     * several positions and still produce the same text. The alignment picks one
+     * arbitrarily, which can leave a mark in the middle of a word; among the positions
+     * that say the same thing, this keeps the one a reader would have chosen.
+     * @param {string} left - the removed stream.
+     * @param {string} right - the added stream.
+     * @param {[[number, number], [number, number]]} gap - the change on both sides.
+     * @param {[number, number, number, number]} bounds - how far each side may move.
+     * @returns {[[number, number], [number, number]]} the change, possibly slid.
+     */
+    function shiftChange(left, right, gap, bounds) {
+      const insertion = gap[0][0] === gap[0][1]
+      const deletion = gap[1][0] === gap[1][1]
+      if (insertion === deletion) return gap
+      const text = insertion ? right : left
+      const start = insertion ? gap[1][0] : gap[0][0]
+      const end = insertion ? gap[1][1] : gap[0][1]
+      const textLow = insertion ? bounds[2] : bounds[0]
+      const textHigh = insertion ? bounds[3] : bounds[1]
+      const pointLow = insertion ? bounds[0] : bounds[2]
+      const pointHigh = insertion ? bounds[1] : bounds[3]
+      const point = insertion ? gap[0][0] : gap[1][0]
+      let back = 0
+      while (back < MAX_SHIFT_CHARS && start - back - 1 >= textLow && end - back - 1 >= textLow
+        && point - back - 1 >= pointLow
+        && text.charCodeAt(start - back - 1) === text.charCodeAt(end - back - 1)) back += 1
+      let forward = 0
+      while (forward < MAX_SHIFT_CHARS && end + forward < textHigh && point + forward < pointHigh
+        && text.charCodeAt(start + forward) === text.charCodeAt(end + forward)) forward += 1
+      if (back === 0 && forward === 0) return gap
+      let best = 0
+      let bestScore = -1
+      for (let delta = -back; delta <= forward; delta += 1) {
+        const score = insertion
+          ? boundaryScore(left, gap[0][0] + delta)
+            + boundaryScore(right, gap[1][0] + delta)
+            + boundaryScore(right, gap[1][1] + delta)
+          : boundaryScore(left, gap[0][0] + delta)
+            + boundaryScore(left, gap[0][1] + delta)
+            + boundaryScore(right, gap[1][0] + delta)
+        if (score > bestScore) {
+          bestScore = score
+          best = delta
+        }
+      }
+      return [
+        [gap[0][0] + best, gap[0][1] + best],
+        [gap[1][0] + best, gap[1][1] + best],
+      ]
+    }
 
     /**
      * Whether one character can sit inside a word.
@@ -727,22 +831,6 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * A mask of the characters some spans cover.
-     * @param {number} length - the stream length.
-     * @param {[number, number][]} spans - half-open character ranges.
-     * @returns {Uint8Array} 1 where a span reaches.
-     */
-    function coveredMask(length, spans) {
-      const mask = new Uint8Array(length)
-      for (const span of spans) {
-        const from = Math.max(0, span[0])
-        const to = Math.min(length, span[1])
-        if (to > from) mask.fill(1, from, to)
-      }
-      return mask
-    }
-
-    /**
      * Widen one span to whole words where it cuts them.
      * @param {string} text - one side's stream.
      * @param {[number, number]} span - the change.
@@ -763,32 +851,21 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Grow a change to whole words, unless the joined words are mostly unchanged.
+     * Widen a change to the words it cuts, so no mark ever starts or ends inside a word.
      *
-     * Marking half an identifier reads as a typo in the highlighter, so a change that
-     * leaves only a small part of a word changed keeps only its own characters: the
-     * whole word is grown over only when more than a third of it was rewritten.
+     * Half a word reads as a typo in the highlighter, and the character alignment
+     * produces those often: when the same letters occur elsewhere in the block, a word
+     * can be left with one unclaimed character in the middle and be drawn as if that
+     * letter alone had changed. Widening says what happened — the word changed — rather
+     * than pointing at a letter that did not.
      * @param {string} left - the removed stream.
      * @param {string} right - the added stream.
      * @param {[number, number]} leftSpan - the change on the removed side.
      * @param {[number, number]} rightSpan - the change on the added side.
-     * @param {Uint8Array} leftEqual - which removed characters are shared.
-     * @param {Uint8Array} rightEqual - which added characters are shared.
      * @returns {[[number, number], [number, number]]} the change to draw.
      */
-    function growChange(left, right, leftSpan, rightSpan, leftEqual, rightEqual) {
-      const grownLeft = wordSpan(left, leftSpan)
-      const grownRight = wordSpan(right, rightSpan)
-      const leftGrown = grownLeft[0] !== leftSpan[0] || grownLeft[1] !== leftSpan[1]
-      const rightGrown = grownRight[0] !== rightSpan[0] || grownRight[1] !== rightSpan[1]
-      if (!leftGrown && !rightGrown) return [leftSpan, rightSpan]
-      let kept = 0
-      for (let at = grownLeft[0]; at < grownLeft[1]; at += 1) if (leftEqual[at] === 1) kept += 1
-      for (let at = grownRight[0]; at < grownRight[1]; at += 1) if (rightEqual[at] === 1) kept += 1
-      const total = (grownLeft[1] - grownLeft[0]) + (grownRight[1] - grownRight[0])
-      return kept < total * WORD_KEEP_RATIO
-        ? [grownLeft, grownRight]
-        : [leftSpan, rightSpan]
+    function growChange(left, right, leftSpan, rightSpan) {
+      return [wordSpan(left, leftSpan), wordSpan(right, rightSpan)]
     }
 
     /**
@@ -850,27 +927,30 @@ window.__ModuleLoader__.load({
         return
       }
       const common = commonRuns(leftText, rightText)
-      const leftEqual = coveredMask(leftText.length, common.map(run => [run.left, run.left + run.length]))
-      const rightEqual = coveredMask(rightText.length, common.map(run => [run.right, run.right + run.length]))
-      const leftSpans = []
-      const rightSpans = []
+      const gaps = []
       let leftAt = 0
       let rightAt = 0
       for (const run of common) {
-        if (run.left > leftAt || run.right > rightAt) {
-          const grown = growChange(
-            leftText, rightText, [leftAt, run.left], [rightAt, run.right], leftEqual, rightEqual,
-          )
-          leftSpans.push(grown[0])
-          rightSpans.push(grown[1])
-        }
+        if (run.left > leftAt || run.right > rightAt) gaps.push([[leftAt, run.left], [rightAt, run.right]])
         leftAt = run.left + run.length
         rightAt = run.right + run.length
       }
       if (leftAt < leftText.length || rightAt < rightText.length) {
-        const grown = growChange(
-          leftText, rightText, [leftAt, leftText.length], [rightAt, rightText.length], leftEqual, rightEqual,
-        )
+        gaps.push([[leftAt, leftText.length], [rightAt, rightText.length]])
+      }
+      const leftSpans = []
+      const rightSpans = []
+      for (let at = 0; at < gaps.length; at += 1) {
+        const before = at > 0 ? gaps[at - 1] : undefined
+        const after = at + 1 < gaps.length ? gaps[at + 1] : undefined
+        const bounds = [
+          before === undefined ? 0 : before[0][1],
+          after === undefined ? leftText.length : after[0][0],
+          before === undefined ? 0 : before[1][1],
+          after === undefined ? rightText.length : after[1][0],
+        ]
+        const shifted = shiftChange(leftText, rightText, gaps[at], bounds)
+        const grown = growChange(leftText, rightText, shifted[0], shifted[1])
         leftSpans.push(grown[0])
         rightSpans.push(grown[1])
       }

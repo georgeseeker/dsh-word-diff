@@ -128,12 +128,20 @@ Whether a row carries marks at all is decided by the line-level pairing, by two 
 A row that fails either rule keeps only its line background, exactly what a purely added or
 deleted line gets.
 
-Inside that, the alignment does the work. A change is grown to whole words where it cuts one
-— `isEnabled` → `isOn` is marked as two words, not as half of each — unless most of the
-joined word is unchanged, in which case only the changed letters are worth marking. Changes
-separated by at most two unchanged characters are then drawn as one mark, which is what stops
-a heavily rewritten line from turning into confetti; a gap holding a word is never swallowed,
-so two edits separated by real text stay two marks.
+Inside that, the alignment does the work, and two rules shape what it draws.
+
+**A mark never starts or ends inside a word.** The character alignment leaves single letters
+unclaimed surprisingly often — the same letter occurs elsewhere in the block, gets matched
+there, and the word it belonged to is drawn as if only that letter had changed. Every change
+is therefore grown to the words it cuts, so `isEnabled` → `isOn` is two whole words and
+`section` is never drawn as `se⟦c⟧tion`. A change that can be stated at several positions,
+such as an insertion among repeated characters, is first slid to the best boundary it can
+reach — beside a space or a comma rather than between two letters. The slide never changes
+the text the comparison produces.
+
+**Few long marks.** Changes separated by at most two unchanged characters are drawn as one
+mark, which is what stops a heavily rewritten line from turning into confetti; a gap holding
+a word is never swallowed, so two edits separated by real text stay two marks.
 
 Blocks shorter than 500 characters are aligned with a filled table, which favours consecutive
 matches over a merely longest one. Larger blocks use Myers' `O(ND)` pass instead, so their cost
