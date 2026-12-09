@@ -324,16 +324,16 @@ window.__ModuleLoader__.load({
 
     // ── hunk model ────────────────────────────────────────────────────────────
 
-    /** Similarity at or above which a removal and an addition are the same line rewritten. */
-    const MIN_PAIR_SIMILARITY = 0.25
-    /** Lower similarity that still counts as a rewrite once enough tokens line up in order. */
-    const LOOSE_PAIR_SIMILARITY = 0.2
     /**
-     * Tokens that must line up for the looser similarity to pair two lines. A sentence
-     * rewritten in place keeps only a fraction of its words — the abstract's contribution
-     * sentence shares a quarter of them — and a ratio alone would call that a replacement.
+     * Similarity at or above which a removal and an addition are the same line rewritten.
+     *
+     * A lower bar was once kept for sentences rewritten in place, which keep only a
+     * fraction of their words. It turned out to pair paragraphs that merely share a
+     * topic: a 500-character paragraph replaced by an 876-character one scored 0.245,
+     * cleared that bar, and was drawn as an edit of the paragraph it replaced. The bar
+     * is the whole rule now, and a line below it keeps only its line background.
      */
-    const MIN_SHARED_TOKENS = 8
+    const MIN_PAIR_SIMILARITY = 0.25
     /**
      * Share of a line the marks may cover before it is drawn as a plain replacement.
      * Past this the marks repaint the line and say nothing the background does not.
@@ -346,16 +346,16 @@ window.__ModuleLoader__.load({
      * Token overlap of two lines, used to decide which removal an addition rewrote.
      * @param {string} leftText - the removed line.
      * @param {string} rightText - the added line.
-     * @returns {{ratio: number, shared: number}} twice the shared prefix–suffix-agnostic token
-     *   count over their total length, and that shared count itself.
+     * @returns {number} twice the shared prefix–suffix-agnostic token count over their
+     *   total length.
      */
     function similarity(leftText, rightText) {
       // Whitespace is ignored here: every indented line shares it, and it would
       // otherwise score two unrelated lines as half identical.
       const left = tokenize(leftText).filter(token => token.trim() !== '')
       const right = tokenize(rightText).filter(token => token.trim() !== '')
-      if (left.length === 0 && right.length === 0) return { ratio: 1, shared: 0 }
-      if (left.length === 0 || right.length === 0) return { ratio: 0, shared: 0 }
+      if (left.length === 0 && right.length === 0) return 1
+      if (left.length === 0 || right.length === 0) return 0
       const width = right.length + 1
       const table = new Uint16Array((left.length + 1) * width)
       for (let i = left.length - 1; i >= 0; i -= 1) {
@@ -365,17 +365,7 @@ window.__ModuleLoader__.load({
             : Math.max(table[(i + 1) * width + j], table[i * width + j + 1])
         }
       }
-      return { ratio: (2 * table[0]) / (left.length + right.length), shared: table[0] }
-    }
-
-    /**
-     * Whether one aligned pair is the same line rewritten rather than two unrelated lines.
-     * @param {{ratio: number, shared: number}} match - the pair's token overlap.
-     * @returns whether the pair may carry word marks.
-     */
-    function rewritten(match) {
-      return match.ratio >= MIN_PAIR_SIMILARITY
-        || match.ratio >= LOOSE_PAIR_SIMILARITY && match.shared >= MIN_SHARED_TOKENS
+      return (2 * table[0]) / (left.length + right.length)
     }
 
     /**
@@ -397,17 +387,10 @@ window.__ModuleLoader__.load({
         return pairs
       }
       const score = []
-      const overlaps = []
       for (let i = 0; i < n; i += 1) {
         const row = []
-        const overlapsRow = []
-        for (let j = 0; j < m; j += 1) {
-          const match = similarity(rows[dels[i]].text, rows[adds[j]].text)
-          row.push(match.ratio)
-          overlapsRow.push(match)
-        }
+        for (let j = 0; j < m; j += 1) row.push(similarity(rows[dels[i]].text, rows[adds[j]].text))
         score.push(row)
-        overlaps.push(overlapsRow)
       }
       const best = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0))
       for (let i = n - 1; i >= 0; i -= 1) {
@@ -419,7 +402,7 @@ window.__ModuleLoader__.load({
       let j = 0
       while (i < n && j < m) {
         if (best[i][j] === score[i][j] + best[i + 1][j + 1]) {
-          if (rewritten(overlaps[i][j])) pairs.push([dels[i], adds[j]])
+          if (score[i][j] >= MIN_PAIR_SIMILARITY) pairs.push([dels[i], adds[j]])
           i += 1
           j += 1
         } else if (best[i][j] === best[i + 1][j]) i += 1

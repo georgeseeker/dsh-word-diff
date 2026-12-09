@@ -119,9 +119,9 @@ stays plain, and a change may span the boundary between two rows.
 
 Whether a row carries marks at all is decided by the line-level pairing, by two rules:
 
-- a removal and an addition must look like the same line rewritten — at least 25% token
-  overlap, or 20% while sharing eight or more words in order, which is what a sentence
-  rewritten in place keeps;
+- a removal and an addition must look like the same line rewritten: at least 25% of their
+  tokens in common. A line below that bar keeps only its line background, so a paragraph
+  replaced by an unrelated one reads as a deletion and an addition, not as an edit;
 - the marks may not cover more than 85% of the row. Past that they repaint the line and say
   nothing its background does not, so the row is drawn plain.
 
