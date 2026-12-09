@@ -122,8 +122,10 @@ Whether a row carries marks at all is decided by the line-level pairing, by two 
 - a removal and an addition must look like the same line rewritten: at least 25% of their
   tokens in common. A line below that bar keeps only its line background, so a paragraph
   replaced by an unrelated one reads as a deletion and an addition, not as an edit;
-- the marks may not cover more than 85% of the row. Past that they repaint the line and say
-  nothing its background does not, so the row is drawn plain.
+- the marks may not cover more than half the row. Past that the marks repaint the line and
+  say nothing its background does not: the line is read as rewritten rather than edited, and
+  it is drawn plain — as is the rest of its block, because a pair marked on one side and
+  plain on the other reads as a mistake.
 
 A row that fails either rule keeps only its line background, exactly what a purely added or
 deleted line gets.

@@ -336,9 +336,13 @@ window.__ModuleLoader__.load({
     const MIN_PAIR_SIMILARITY = 0.25
     /**
      * Share of a line the marks may cover before it is drawn as a plain replacement.
-     * Past this the marks repaint the line and say nothing the background does not.
+     *
+     * Past half the line, the marks repaint it and say nothing its background does not,
+     * so the line reads as rewritten rather than edited. The share is measured before
+     * the marks are coalesced, and one line over the line drops its whole block, because
+     * a pair marked on one side and plain on the other reads as a mistake.
      */
-    const MAX_MARK_RATIO = 0.85
+    const MAX_MARK_RATIO = 0.5
     /** Largest removal/add run aligned by score; longer runs pair by position instead. */
     const MAX_ALIGN_ROWS = 40
 
@@ -852,14 +856,15 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Cut one side's changed spans into per-row runs.
+     * Cut one side's changed spans into per-row cuts.
      * @param {ReturnType<typeof hunkRows>} rows - the hunk's rows.
      * @param {number[]} indexes - this side's row indexes, ascending.
      * @param {[number, number][]} spans - the side's changes, in stream coordinates.
      * @param {Set<number>} allowed - rows that have a counterpart, so may carry marks.
-     * @param {(undefined | {text: string, changed: boolean}[])[]} runs - filled per row.
+     * @returns {{index: number, text: string, cuts: [number, number][]}[]} the rows that carry marks.
      */
-    function drawSide(rows, indexes, spans, allowed, runs) {
+    function rowCuts(rows, indexes, spans, allowed) {
+      const out = []
       let offset = 0
       for (const index of indexes) {
         const text = rows[index].text
@@ -878,19 +883,32 @@ window.__ModuleLoader__.load({
           if (last !== undefined && cut[0] <= last[1] + MAX_MATCH_GAP) last[1] = Math.max(last[1], cut[1])
           else merged.push([cut[0], cut[1]])
         }
+        out.push({ index, text, cuts: merged })
+      }
+      return out
+    }
+
+    /**
+     * Turn per-row cuts into runs, with the share of the row they cover.
+     * @param {{index: number, text: string, cuts: [number, number][]}[]} rowCuts - the cuts to draw.
+     * @returns {{index: number, ratio: number, runs: {text: string, changed: boolean}[]}[]} the runs.
+     */
+    function rowRuns(rowCuts) {
+      const out = []
+      for (const { index, text, cuts } of rowCuts) {
         let marked = 0
-        for (const cut of merged) marked += cut[1] - cut[0]
-        if (marked / text.length > MAX_MARK_RATIO) continue
+        for (const cut of cuts) marked += cut[1] - cut[0]
         const drawn = []
         let at = 0
-        for (const cut of merged) {
+        for (const cut of cuts) {
           if (cut[0] > at) drawn.push({ text: text.slice(at, cut[0]), changed: false })
           drawn.push({ text: text.slice(cut[0], cut[1]), changed: true })
           at = cut[1]
         }
         if (at < text.length) drawn.push({ text: text.slice(at), changed: false })
-        runs[index] = coalesceRuns(drawn)
+        out.push({ index, ratio: marked / text.length, runs: coalesceRuns(drawn) })
       }
+      return out
     }
 
     /**
@@ -937,8 +955,12 @@ window.__ModuleLoader__.load({
         leftSpans.push(grown[0])
         rightSpans.push(grown[1])
       }
-      drawSide(rows, dels, leftSpans, allowed, runs)
-      drawSide(rows, adds, rightSpans, allowed, runs)
+      const leftRuns = rowRuns(rowCuts(rows, dels, leftSpans, allowed))
+      const rightRuns = rowRuns(rowCuts(rows, adds, rightSpans, allowed))
+      for (const row of leftRuns) if (row.ratio > MAX_MARK_RATIO) return
+      for (const row of rightRuns) if (row.ratio > MAX_MARK_RATIO) return
+      for (const row of leftRuns) runs[row.index] = row.runs
+      for (const row of rightRuns) runs[row.index] = row.runs
     }
 
     /**
