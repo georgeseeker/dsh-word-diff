@@ -514,6 +514,15 @@ window.__ModuleLoader__.load({
     const MAX_MYERS_DEPTH = 64
     /** Equal characters two changes may leave between them before they draw as one. */
     const MAX_MATCH_GAP = 2
+    /**
+     * Marks one row may carry before the row is drawn line by line instead.
+     *
+     * A paragraph rewritten sentence by sentence produces dozens of small marks that
+     * say less than the line background does, so past this many the whole block keeps
+     * only its backgrounds. The count is per row, and one row over the line drops the
+     * block: a pair with marks on one side and none on the other reads as a mistake.
+     */
+    const MAX_MARKS_PER_ROW = 12
     /** Characters a one-sided change may slide while the text it produces stays the same. */
     const MAX_SHIFT_CHARS = 100
 
@@ -852,14 +861,15 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Cut one side's changed spans into per-row runs.
+     * Cut one side's changed spans into per-row cuts.
      * @param {ReturnType<typeof hunkRows>} rows - the hunk's rows.
      * @param {number[]} indexes - this side's row indexes, ascending.
      * @param {[number, number][]} spans - the side's changes, in stream coordinates.
      * @param {Set<number>} allowed - rows that have a counterpart, so may carry marks.
-     * @param {(undefined | {text: string, changed: boolean}[])[]} runs - filled per row.
+     * @returns {{index: number, text: string, cuts: [number, number][]}[]} the rows that carry marks.
      */
-    function drawSide(rows, indexes, spans, allowed, runs) {
+    function rowCuts(rows, indexes, spans, allowed) {
+      const out = []
       let offset = 0
       for (const index of indexes) {
         const text = rows[index].text
@@ -878,19 +888,44 @@ window.__ModuleLoader__.load({
           if (last !== undefined && cut[0] <= last[1] + MAX_MATCH_GAP) last[1] = Math.max(last[1], cut[1])
           else merged.push([cut[0], cut[1]])
         }
+        out.push({ index, text, cuts: merged })
+      }
+      return out
+    }
+
+    /**
+     * Turn per-row cuts into runs, dropping a row the marks would repaint.
+     * @param {{index: number, text: string, cuts: [number, number][]}[]} rowCuts - the cuts to draw.
+     * @returns {{index: number, runs: {text: string, changed: boolean}[]}[]} the rows to draw.
+     */
+    function buildRuns(rowCuts) {
+      const out = []
+      for (const { index, text, cuts } of rowCuts) {
         let marked = 0
-        for (const cut of merged) marked += cut[1] - cut[0]
+        for (const cut of cuts) marked += cut[1] - cut[0]
         if (marked / text.length > MAX_MARK_RATIO) continue
         const drawn = []
         let at = 0
-        for (const cut of merged) {
+        for (const cut of cuts) {
           if (cut[0] > at) drawn.push({ text: text.slice(at, cut[0]), changed: false })
           drawn.push({ text: text.slice(cut[0], cut[1]), changed: true })
           at = cut[1]
         }
         if (at < text.length) drawn.push({ text: text.slice(at), changed: false })
-        runs[index] = coalesceRuns(drawn)
+        out.push({ index, runs: coalesceRuns(drawn) })
       }
+      return out
+    }
+
+    /**
+     * The marks a row's runs would draw.
+     * @param {{text: string, changed: boolean}[]} runs - one row's runs.
+     * @returns {number} how many marks they hold.
+     */
+    function markCount(runs) {
+      let count = 0
+      for (const run of runs) if (run.changed) count += 1
+      return count
     }
 
     /**
@@ -937,8 +972,14 @@ window.__ModuleLoader__.load({
         leftSpans.push(grown[0])
         rightSpans.push(grown[1])
       }
-      drawSide(rows, dels, leftSpans, allowed, runs)
-      drawSide(rows, adds, rightSpans, allowed, runs)
+      const leftCuts = rowCuts(rows, dels, leftSpans, allowed)
+      const rightCuts = rowCuts(rows, adds, rightSpans, allowed)
+      const leftRuns = buildRuns(leftCuts)
+      const rightRuns = buildRuns(rightCuts)
+      for (const row of leftRuns) if (markCount(row.runs) > MAX_MARKS_PER_ROW) return
+      for (const row of rightRuns) if (markCount(row.runs) > MAX_MARKS_PER_ROW) return
+      for (const row of leftRuns) runs[row.index] = row.runs
+      for (const row of rightRuns) runs[row.index] = row.runs
     }
 
     /**
